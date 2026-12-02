@@ -81,10 +81,11 @@ func (e *Encoder) encodeWithOption(ctx *encoder.RuntimeContext, v any, optFuncs 
 		buf = buf[:len(buf)-1]
 	}
 	buf = append(buf, '\n')
-	if _, err := e.w.Write(buf); err != nil {
-		return err
+	n, err := e.w.Write(buf)
+	if err == nil && n < len(buf) {
+		err = io.ErrShortWrite
 	}
-	return nil
+	return err
 }
 
 // SetEscapeHTML specifies whether problematic HTML characters should be escaped inside JSON quoted strings.

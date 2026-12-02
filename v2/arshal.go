@@ -138,7 +138,11 @@ func MarshalWrite(out io.Writer, in any, opts ...Options) error {
 	}
 	releaseCallState(st)
 	if err == nil {
-		_, err = out.Write(buf)
+		n, werr := out.Write(buf)
+		if werr == nil && n < len(buf) {
+			werr = io.ErrShortWrite
+		}
+		err = werr
 	}
 	encoder.ReleaseRuntimeContext(ctx)
 	return err
@@ -204,7 +208,11 @@ func MarshalWriteOf[T any](out io.Writer, in T, opts ...Options) error {
 	}
 	releaseCallState(st)
 	if err == nil {
-		_, err = out.Write(buf)
+		n, werr := out.Write(buf)
+		if werr == nil && n < len(buf) {
+			werr = io.ErrShortWrite
+		}
+		err = werr
 	}
 	encoder.ReleaseRuntimeContext(ctx)
 	return err

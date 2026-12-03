@@ -336,7 +336,7 @@ fmt.Println(string(b)) // {"X":1,"U":{"T":{"X":2,"U":null}}}
 
 In `go-json`, recursive processing is processed by the operation type of ` opStructFieldRecursive`.
 
-In this operation, after acquiring the opcode sequence used for recursive processing, the function is **not** called recursively as it is, but the necessary values ​​are saved by itself and implemented by moving to the next operation.
+In this operation, after acquiring the opcode sequence used for recursive processing, the function is **not** called recursively as it is, but the necessary values are saved by itself and implemented by moving to the next operation.
 
 The technique of implementing recursive processing with the `JMP` operation while avoiding the `CALL` operation is a famous technique for implementing a high-speed virtual machine.
 

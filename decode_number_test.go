@@ -2,11 +2,13 @@ package json_test
 
 import (
 	stdjson "encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
 	json "github.com/goccy/go-json"
@@ -129,6 +131,101 @@ func TestDecodeFloatAsStrconv(t *testing.T) {
 		}
 		if a, ok := v.A.(float64); !ok || math.Float64bits(a) != math.Float64bits(want) {
 			t.Fatalf("%s: into interface{}: got %v, want %v", literal, v.A, want)
+		}
+	}
+}
+
+func TestDecodeFloat32AsStrconv(t *testing.T) {
+	// The float32 of a number is the one strconv.ParseFloat(s, 32) gives, bit for bit, for both float32 and *float32.
+	r := rand.New(rand.NewSource(4))
+	var literals []string
+	for i := 0; i < 20000; i++ {
+		var f float32
+		switch i % 4 {
+		case 0:
+			f = float32(r.Float64() * math.Pow(10, float64(r.Intn(30)-15)))
+		case 1:
+			f = float32(r.Int63n(1 << 24))
+		case 2:
+			f = math.Float32frombits(r.Uint32())
+			if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+				continue
+			}
+		case 3:
+			f = float32(r.Intn(1000000)) / 1000
+		}
+		if r.Intn(2) == 0 {
+			f = -f
+		}
+		for _, format := range []byte{'g', 'e', 'f'} {
+			literals = append(literals, strconv.FormatFloat(float64(f), format, -1, 32))
+		}
+		literals = append(literals, strconv.FormatFloat(float64(f), 'e', r.Intn(12), 32))
+	}
+	literals = append(literals,
+		"0", "-0", "0.0", "-0.0", "-0e0", "1e10", "1e11", "1e22", "1e23",
+		"1.00000005960464477550", "-1.00000005960464477550",
+		"7.038531e-26", "-7.038531e-26", "9000000000.0000001",
+		"1.000000059604644775390625", "1.0000000596046447753906250000000001",
+		"3.4028234663852886e38", "3.4028235e38", "3.4028235677973366e38",
+		"-3.4028235e38", "-3.4028235677973366e38",
+		"3.4028235677973367e38", "-3.4028235677973367e38",
+		"1e40", "-1e40", "1e400", "-1e400",
+		"1.401298464324817e-45", "-1.401298464324817e-45",
+		"7.006492321624086e-46", "7.006492321624085e-46",
+		"1.1754942106924411e-38", "1.1754942807573643e-38",
+		"1e-46", "-1e-46", "1e-400", "-1e-400",
+		"18446744073709551616.5", "0.18446744073709551616",
+		"1"+strings.Repeat("0", 64)+".5",
+		"0."+strings.Repeat("0", 10001)+"1e100000",
+		"0."+strings.Repeat("0", 10001)+"1e-100000",
+	)
+	for _, literal := range literals {
+		want, err := strconv.ParseFloat(literal, 32)
+		if err != nil {
+			const sentinel = float32(12.5)
+			f := sentinel
+			var typeErr *json.UnmarshalTypeError
+			if decErr := json.Unmarshal([]byte(literal), &f); !errors.As(decErr, &typeErr) {
+				t.Fatalf("%s into float32: got err=%v, want UnmarshalTypeError", literal, decErr)
+			}
+			if f != sentinel {
+				t.Fatalf("%s into float32: modified target to %v on overflow", literal, f)
+			}
+			pVal := sentinel
+			p := &pVal
+			if decErr := json.Unmarshal([]byte(literal), &p); !errors.As(decErr, &typeErr) {
+				t.Fatalf("%s into *float32: got err=%v, want UnmarshalTypeError", literal, decErr)
+			}
+			if p == nil || *p != sentinel {
+				t.Fatalf("%s into *float32: modified target on overflow", literal)
+			}
+			continue
+		}
+		wantBits := math.Float32bits(float32(want))
+		var f float32
+		if decErr := json.Unmarshal([]byte(literal), &f); decErr != nil {
+			t.Fatalf("%s into float32: %v", literal, decErr)
+		}
+		if gotBits := math.Float32bits(f); gotBits != wantBits {
+			t.Fatalf("%s into float32: got %v (%08x), want %v (%08x)", literal, f, gotBits, float32(want), wantBits)
+		}
+		var p *float32
+		if decErr := json.Unmarshal([]byte(literal), &p); decErr != nil {
+			t.Fatalf("%s into *float32: %v", literal, decErr)
+		}
+		if p == nil || math.Float32bits(*p) != wantBits {
+			t.Fatalf("%s into *float32: got %v, want %v (%08x)", literal, p, float32(want), wantBits)
+		}
+		var s struct {
+			F float32
+			P *float32
+		}
+		if decErr := json.Unmarshal([]byte(`{"F":`+literal+`,"P":`+literal+`}`), &s); decErr != nil {
+			t.Fatalf("%s into struct: %v", literal, decErr)
+		}
+		if math.Float32bits(s.F) != wantBits || s.P == nil || math.Float32bits(*s.P) != wantBits {
+			t.Fatalf("%s into struct: got F=%v (%08x), P=%v; want %08x", literal, s.F, math.Float32bits(s.F), s.P, wantBits)
 		}
 	}
 }

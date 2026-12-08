@@ -167,6 +167,102 @@ func ParseFloatTerminated(buf []byte, cursor int64) (float64, int64, bool) {
 	return f, cursor, true
 }
 
+// float32pow10 are the powers of ten which a float32 holds exactly.
+var float32pow10 = [...]float32{
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+}
+
+// ParseFloat32Terminated parses the number at cursor of a terminated buffer, as the JSON grammar has it, into a
+// float32 with single rounding when its mantissa has at most 19 digits: the float32 of a mantissa of at most 24 bits
+// times or divided by a power of ten which a float32 holds exactly is correctly rounded as it is (Clinger's fast path),
+// and any other is multiplied by the power of ten from a table (mulPow10Float32). The result is the one of
+// strconv.ParseFloat(s, 32), and the position after the number. It returns false for a number which is not decided so,
+// or anything which is not a number by the grammar, which the caller parses as it did before.
+func ParseFloat32Terminated(buf []byte, cursor int64) (float32, int64, bool) {
+	begin := cursor
+	neg := buf[cursor] == '-'
+	if neg {
+		cursor++
+	}
+	if buf[cursor]-'0' > 9 {
+		return 0, 0, false
+	}
+	mantissa, cursor, digits := ParseDigits(buf, cursor)
+	exp := 0
+	if buf[cursor] == '.' {
+		cursor++
+		start := cursor
+		for {
+			d := buf[cursor] - '0'
+			if d > 9 {
+				break
+			}
+			mantissa = mantissa*10 + uint64(d)
+			cursor++
+		}
+		fraction := int(cursor - start)
+		if fraction == 0 {
+			return 0, 0, false
+		}
+		exp = -fraction
+		digits += fraction
+	}
+	if c := buf[cursor]; c == 'e' || c == 'E' {
+		cursor++
+		expNeg := false
+		switch buf[cursor] {
+		case '-':
+			expNeg = true
+			cursor++
+		case '+':
+			cursor++
+		}
+		start := cursor
+		e := 0
+		for {
+			d := buf[cursor] - '0'
+			if d > 9 {
+				break
+			}
+			if e < 10000 {
+				e = e*10 + int(d)
+			}
+			cursor++
+		}
+		if cursor == start {
+			return 0, 0, false
+		}
+		if e >= 10000 {
+			return 0, 0, false
+		}
+		if expNeg {
+			e = -e
+		}
+		exp += e
+	}
+	if digits > MaxUint64Digits && significantDigits(buf, begin) > MaxUint64Digits {
+		return 0, 0, false
+	}
+	var f float32
+	if mantissa <= 1<<24 && exp >= -10 && exp <= 10 {
+		f = float32(mantissa)
+		if exp < 0 {
+			f /= float32pow10[-exp]
+		} else {
+			f *= float32pow10[exp]
+		}
+	} else {
+		var ok bool
+		if f, ok = mulPow10Float32(mantissa, exp); !ok {
+			return 0, 0, false
+		}
+	}
+	if neg {
+		f = -f
+	}
+	return f, cursor, true
+}
+
 // significantDigits is the number of the digits of the mantissa of the number at start, which ParseFloatTerminated
 // read: the digits of its integer part and its fraction from the first one which is not zero. It is a function of
 // its own, which is not inlined, so that the numbers of a few digits, which don't need it, are parsed without a jump

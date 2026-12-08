@@ -570,7 +570,7 @@ func (s *Stream) decodeNestedV2(dec Decoder, p unsafe.Pointer, depth, from int64
 		if _, invalid := d.ptr.(*v2InvalidDecoder); c == '{' || c == '[' || invalid && c != 'n' {
 			return s.decodeNestedV2(d.ptr, p, depth, from)
 		}
-	case *intDecoder, *uintDecoder, *floatDecoder, *boolDecoder, v2StringDecoder, *v2InterfaceDecoder:
+	case *intDecoder, *uintDecoder, *floatDecoder, *float32Decoder, *boolDecoder, v2StringDecoder, *v2InterfaceDecoder:
 		// a string, a number or a literal which the buffer has whole is decoded in it, as v1 decodes it, after from,
 		// which a read for the rest of a string keeps ( see decodeScalar, which decodes a value of an interface only
 		// into a nil interface{} )

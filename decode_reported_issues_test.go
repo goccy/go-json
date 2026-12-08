@@ -4,12 +4,14 @@ import (
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	json "github.com/goccy/go-json"
@@ -619,6 +621,391 @@ func TestNulAfterValue(t *testing.T) {
 		gotErr, wantErr := json.UnmarshalOf([]byte(doc), &got), stdjson.Unmarshal([]byte(doc), &want)
 		if describeTypeErrorMessage(gotErr) != describeTypeErrorMessage(wantErr) {
 			t.Errorf("UnmarshalOf(%q): got %s, want %s", doc, describeTypeErrorMessage(gotErr), describeTypeErrorMessage(wantErr))
+		}
+	}
+}
+
+type issue793Float32 float32
+
+func TestIssue793Float32RoundingAndMaxFloat32(t *testing.T) {
+	expSatCancel := "0." + strings.Repeat("0", 10001) + "1e100000"
+	expSatOverflow := "0." + strings.Repeat("0", 500) + "1e100000"
+	expSatUnderflow := "0." + strings.Repeat("0", 10001) + "1e-100000"
+
+	type entry struct {
+		name     string
+		decode   func(doc string, v any) error
+		isStream bool
+	}
+	entries := []entry{
+		{
+			name:   "Unmarshal",
+			decode: func(doc string, v any) error { return json.Unmarshal([]byte(doc), v) },
+		},
+		{
+			name:   "DecoderWhole",
+			decode: func(doc string, v any) error { return json.NewDecoder(strings.NewReader(doc)).Decode(v) },
+		},
+		{
+			name: "DecoderOneByte",
+			decode: func(doc string, v any) error {
+				return json.NewDecoder(iotest.OneByteReader(strings.NewReader(doc))).Decode(v)
+			},
+			isStream: true,
+		},
+	}
+
+	validCases := []struct {
+		literal  string
+		wantBits uint32
+		hasBits  bool
+	}{
+		// Double-rounding halfway points
+		{"1.00000005960464477550", 0x3f800001, true},
+		{"-1.00000005960464477550", 0xbf800001, true},
+		{"7.038531e-26", 0x15ae43fd, true},
+		{"-7.038531e-26", 0x95ae43fd, true},
+		{"9000000000.0000001", 0, false},
+		{"1.0000000596046447753906250000000001", 0x3f800001, true},
+		{"1.000000059604644775390625", 0x3f800000, true},
+
+		// MaxFloat32 boundary
+		{"3.4028234663852886e38", math.Float32bits(math.MaxFloat32), true},
+		{"3.4028235e38", 0x7f7fffff, true},
+		{"3.4028235677973366e38", 0x7f7fffff, true},
+		{"-3.4028235e38", 0xff7fffff, true},
+		{"-3.4028235677973366e38", 0xff7fffff, true},
+
+		// Subnormals and underflow
+		{"1.401298464324817e-45", 0x00000001, true},
+		{"-1.401298464324817e-45", 0x80000001, true},
+		{"7.006492321624086e-46", 0x00000001, true},
+		{"7.006492321624085e-46", 0x00000000, true},
+		{"1.1754942106924411e-38", 0x007fffff, true},
+		{"1.1754942807573643e-38", 0x00800000, true},
+		{"1e-46", 0x00000000, true},
+		{"-1e-46", 0x80000000, true},
+		{expSatUnderflow, 0x00000000, true},
+		{"-" + expSatUnderflow, 0x80000000, true},
+		{expSatCancel, 0, false},
+		{"-" + expSatCancel, 0, false},
+
+		// Negative zero
+		{"-0", 0x80000000, true},
+		{"-0.0", 0x80000000, true},
+		{"-0e0", 0x80000000, true},
+		{"-1e-1000", 0x80000000, true},
+
+		// Leading zeros > 19 digits
+		{"0." + strings.Repeat("0", 25) + "1", 0, false},
+		{"0." + strings.Repeat("0", 25) + "100000005960464477550e21", 0, false},
+		{"0." + strings.Repeat("0", 25) + "34028235e64", 0x7f7fffff, true},
+
+		// Wrapping > 19 digits
+		{"18446744073709551616", 0, false},
+		{"18446744073709551616.5", 0, false},
+		{"1844674407370955161.6", 0, false},
+		{"-1844674407370955161.6", 0, false},
+		{"1" + strings.Repeat("0", 64) + ".5e-30", 0, false},
+		{"18446744073709551616e18", 0, false},
+		{"340282350000000000000000000000000000000", 0x7f7fffff, true},
+	}
+
+	for _, tc := range validCases {
+		parsed, err := strconv.ParseFloat(tc.literal, 32)
+		if err != nil {
+			t.Fatalf("strconv.ParseFloat(%q, 32) failed: %v", tc.literal, err)
+		}
+		wantBits := math.Float32bits(float32(parsed))
+		if tc.hasBits && wantBits != tc.wantBits {
+			t.Fatalf("test setup mismatch for %q: strconv=%08x, want=%08x", tc.literal, wantBits, tc.wantBits)
+		}
+
+		for _, ep := range entries {
+			// Skip 1-byte streaming on the 10k-char exponent saturation literal to keep test runtime fast;
+			// DecoderWhole still covers streaming Decoder on it, and OneByteReader covers normal/long literals below.
+			if ep.isStream && len(tc.literal) > 1000 {
+				continue
+			}
+
+			var f float32
+			if err := ep.decode(tc.literal, &f); err != nil {
+				t.Fatalf("%s(%q -> float32): %v", ep.name, tc.literal, err)
+			}
+			if got := math.Float32bits(f); got != wantBits {
+				t.Fatalf("%s(%q -> float32): got %08x, want %08x", ep.name, tc.literal, got, wantBits)
+			}
+
+			var p *float32
+			if err := ep.decode(tc.literal, &p); err != nil {
+				t.Fatalf("%s(%q -> *float32): %v", ep.name, tc.literal, err)
+			}
+			if p == nil || math.Float32bits(*p) != wantBits {
+				t.Fatalf("%s(%q -> *float32): got %v, want %08x", ep.name, tc.literal, p, wantBits)
+			}
+
+			var pp **float32
+			if err := ep.decode(tc.literal, &pp); err != nil {
+				t.Fatalf("%s(%q -> **float32): %v", ep.name, tc.literal, err)
+			}
+			if pp == nil || *pp == nil || math.Float32bits(**pp) != wantBits {
+				t.Fatalf("%s(%q -> **float32): got %v, want %08x", ep.name, tc.literal, pp, wantBits)
+			}
+
+			var sf struct{ F float32 }
+			if err := ep.decode(`{"F":`+tc.literal+`}`, &sf); err != nil {
+				t.Fatalf("%s(%q -> struct{F float32}): %v", ep.name, tc.literal, err)
+			}
+			if got := math.Float32bits(sf.F); got != wantBits {
+				t.Fatalf("%s(%q -> struct{F float32}): got %08x, want %08x", ep.name, tc.literal, got, wantBits)
+			}
+
+			var sp struct{ F *float32 }
+			if err := ep.decode(`{"F":`+tc.literal+`}`, &sp); err != nil {
+				t.Fatalf("%s(%q -> struct{F *float32}): %v", ep.name, tc.literal, err)
+			}
+			if sp.F == nil || math.Float32bits(*sp.F) != wantBits {
+				t.Fatalf("%s(%q -> struct{F *float32}): got %v, want %08x", ep.name, tc.literal, sp.F, wantBits)
+			}
+
+			var ss struct {
+				F float32 `json:",string"`
+			}
+			if err := ep.decode(`{"F":"`+tc.literal+`"}`, &ss); err != nil {
+				t.Fatalf("%s(%q -> struct{F float32 ,string}): %v", ep.name, tc.literal, err)
+			}
+			if got := math.Float32bits(ss.F); got != wantBits {
+				t.Fatalf("%s(%q -> struct{F float32 ,string}): got %08x, want %08x", ep.name, tc.literal, got, wantBits)
+			}
+
+			var ssp struct {
+				F *float32 `json:",string"`
+			}
+			if err := ep.decode(`{"F":"`+tc.literal+`"}`, &ssp); err != nil {
+				t.Fatalf("%s(%q -> struct{F *float32 ,string}): %v", ep.name, tc.literal, err)
+			}
+			if ssp.F == nil || math.Float32bits(*ssp.F) != wantBits {
+				t.Fatalf("%s(%q -> struct{F *float32 ,string}): got %v, want %08x", ep.name, tc.literal, ssp.F, wantBits)
+			}
+
+			var arr [2]float32
+			if err := ep.decode(`[`+tc.literal+`,`+tc.literal+`]`, &arr); err != nil {
+				t.Fatalf("%s(%q -> [2]float32): %v", ep.name, tc.literal, err)
+			}
+			if math.Float32bits(arr[0]) != wantBits || math.Float32bits(arr[1]) != wantBits {
+				t.Fatalf("%s(%q -> [2]float32): got [%08x %08x], want %08x",
+					ep.name, tc.literal, math.Float32bits(arr[0]), math.Float32bits(arr[1]), wantBits)
+			}
+
+			var ms map[string]float32
+			if err := ep.decode(`{"k":`+tc.literal+`}`, &ms); err != nil {
+				t.Fatalf("%s(%q -> map[string]float32): %v", ep.name, tc.literal, err)
+			}
+			if got := math.Float32bits(ms["k"]); got != wantBits {
+				t.Fatalf("%s(%q -> map[string]float32): got %08x, want %08x", ep.name, tc.literal, got, wantBits)
+			}
+
+			if float32(parsed) != 0 {
+				var mf map[float32]int
+				if err := ep.decode(`{"`+tc.literal+`":7}`, &mf); err != nil {
+					t.Fatalf("%s(%q -> map[float32]int): %v", ep.name, tc.literal, err)
+				}
+				if len(mf) != 1 || mf[float32(parsed)] != 7 {
+					t.Fatalf("%s(%q -> map[float32]int): got %#v, want key %v", ep.name, tc.literal, mf, float32(parsed))
+				}
+			}
+
+			var ifaceTarget float32
+			var iface any = &ifaceTarget
+			if err := ep.decode(tc.literal, &iface); err != nil {
+				t.Fatalf("%s(%q -> any(&float32)): %v", ep.name, tc.literal, err)
+			}
+			if got := math.Float32bits(ifaceTarget); got != wantBits {
+				t.Fatalf("%s(%q -> any(&float32)): got %08x, want %08x", ep.name, tc.literal, got, wantBits)
+			}
+
+			var named issue793Float32
+			if err := ep.decode(tc.literal, &named); err != nil {
+				t.Fatalf("%s(%q -> named float32): %v", ep.name, tc.literal, err)
+			}
+			if got := math.Float32bits(float32(named)); got != wantBits {
+				t.Fatalf("%s(%q -> named float32): got %08x, want %08x", ep.name, tc.literal, got, wantBits)
+			}
+		}
+
+		// UnmarshalOf coverage across targets
+		var fOf float32
+		if err := json.UnmarshalOf([]byte(tc.literal), &fOf); err != nil || math.Float32bits(fOf) != wantBits {
+			t.Fatalf("UnmarshalOf(%q -> float32): got %08x, err=%v; want %08x", tc.literal, math.Float32bits(fOf), err, wantBits)
+		}
+		var pOf *float32
+		if err := json.UnmarshalOf([]byte(tc.literal), &pOf); err != nil || pOf == nil || math.Float32bits(*pOf) != wantBits {
+			t.Fatalf("UnmarshalOf(%q -> *float32): got %v, err=%v; want %08x", tc.literal, pOf, err, wantBits)
+		}
+		var sOf struct {
+			F float32
+			S float32 `json:",string"`
+		}
+		if err := json.UnmarshalOf([]byte(`{"F":`+tc.literal+`,"S":"`+tc.literal+`"}`), &sOf); err != nil ||
+			math.Float32bits(sOf.F) != wantBits || math.Float32bits(sOf.S) != wantBits {
+			t.Fatalf("UnmarshalOf(%q -> struct): got F=%08x S=%08x, err=%v; want %08x",
+				tc.literal, math.Float32bits(sOf.F), math.Float32bits(sOf.S), err, wantBits)
+		}
+		var ifaceTargetOf float32
+		var ifaceOf any = &ifaceTargetOf
+		if err := json.UnmarshalOf([]byte(tc.literal), &ifaceOf); err != nil || math.Float32bits(ifaceTargetOf) != wantBits {
+			t.Fatalf("UnmarshalOf(%q -> any(&float32)): got %08x, err=%v; want %08x",
+				tc.literal, math.Float32bits(ifaceTargetOf), err, wantBits)
+		}
+		var namedOf issue793Float32
+		if err := json.UnmarshalOf([]byte(tc.literal), &namedOf); err != nil || math.Float32bits(float32(namedOf)) != wantBits {
+			t.Fatalf("UnmarshalOf(%q -> named float32): got %08x, err=%v; want %08x",
+				tc.literal, math.Float32bits(float32(namedOf)), err, wantBits)
+		}
+	}
+
+	// Slice > 64 elements (decodeLong / stream_elements.go coverage)
+	longLiterals := []string{
+		"1.00000005960464477550", "-1.00000005960464477550",
+		"7.038531e-26", "-7.038531e-26", "9000000000.0000001",
+		"3.4028235e38", "-3.4028235e38", "3.4028235677973366e38",
+		"1.401298464324817e-45", "-0", "0." + strings.Repeat("0", 25) + "34028235e64",
+		"18446744073709551616.5",
+	}
+	var sliceElems []string
+	var wantSliceBits []uint32
+	for i := 0; i < 72; i++ {
+		lit := longLiterals[i%len(longLiterals)]
+		sliceElems = append(sliceElems, lit)
+		v, err := strconv.ParseFloat(lit, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSliceBits = append(wantSliceBits, math.Float32bits(float32(v)))
+	}
+	longArrayDoc := "[" + strings.Join(sliceElems, ",") + "]"
+	for _, decode := range []struct {
+		name string
+		fn   func(v any) error
+	}{
+		{"Unmarshal", func(v any) error { return json.Unmarshal([]byte(longArrayDoc), v) }},
+		{"UnmarshalOf", func(v any) error { return json.UnmarshalOf([]byte(longArrayDoc), v.(*[]float32)) }},
+		{"DecoderWhole", func(v any) error { return json.NewDecoder(strings.NewReader(longArrayDoc)).Decode(v) }},
+		{"DecoderOneByte", func(v any) error {
+			return json.NewDecoder(iotest.OneByteReader(strings.NewReader(longArrayDoc))).Decode(v)
+		}},
+	} {
+		var got []float32
+		if err := decode.fn(&got); err != nil {
+			t.Fatalf("%s([]float32 len 72): %v", decode.name, err)
+		}
+		if len(got) != len(wantSliceBits) {
+			t.Fatalf("%s([]float32 len 72): len=%d, want %d", decode.name, len(got), len(wantSliceBits))
+		}
+		for i, wantB := range wantSliceBits {
+			if gotB := math.Float32bits(got[i]); gotB != wantB {
+				t.Fatalf("%s([]float32)[%d] (%s): got %08x, want %08x", decode.name, i, sliceElems[i], gotB, wantB)
+			}
+		}
+	}
+
+	// Overflow inputs: must return UnmarshalTypeError and leave target unchanged
+	overflowCases := []string{
+		"3.4028235677973367e38",
+		"-3.4028235677973367e38",
+		"1e40",
+		"-1e40",
+		"1" + strings.Repeat("0", 64) + ".5",
+		expSatOverflow,
+	}
+	for _, lit := range overflowCases {
+		for _, ep := range entries {
+			if ep.isStream && len(lit) > 1000 {
+				continue
+			}
+			const sentinel = float32(42.25)
+			f := sentinel
+			var typeErr *json.UnmarshalTypeError
+			if err := ep.decode(lit, &f); !errors.As(err, &typeErr) {
+				t.Fatalf("%s(%q -> float32): got err=%v, want UnmarshalTypeError", ep.name, lit, err)
+			}
+			if f != sentinel {
+				t.Fatalf("%s(%q -> float32): modified target to %v", ep.name, lit, f)
+			}
+
+			sf := struct{ F, X float32 }{F: sentinel}
+			if err := ep.decode(`{"F":`+lit+`,"X":1}`, &sf); !errors.As(err, &typeErr) {
+				t.Fatalf("%s(%q -> struct): got err=%v, want UnmarshalTypeError", ep.name, lit, err)
+			}
+			if sf.F != sentinel || sf.X != 1 {
+				t.Fatalf("%s(%q -> struct): got %+v, want F=%v X=1", ep.name, lit, sf, sentinel)
+			}
+
+			ss := struct {
+				F float32 `json:",string"`
+			}{F: sentinel}
+			if err := ep.decode(`{"F":"`+lit+`"}`, &ss); !errors.As(err, &typeErr) {
+				t.Fatalf("%s(%q -> struct ,string): got err=%v, want UnmarshalTypeError", ep.name, lit, err)
+			}
+			if ss.F != sentinel {
+				t.Fatalf("%s(%q -> struct ,string): modified target to %v", ep.name, lit, ss.F)
+			}
+
+			ifaceTarget := sentinel
+			var iface any = &ifaceTarget
+			if err := ep.decode(lit, &iface); !errors.As(err, &typeErr) {
+				t.Fatalf("%s(%q -> any(&float32)): got err=%v, want UnmarshalTypeError", ep.name, lit, err)
+			}
+			if ifaceTarget != sentinel {
+				t.Fatalf("%s(%q -> any(&float32)): modified target to %v", ep.name, lit, ifaceTarget)
+			}
+		}
+
+		const sentinel = float32(42.25)
+		fOf := sentinel
+		var typeErr *json.UnmarshalTypeError
+		if err := json.UnmarshalOf([]byte(lit), &fOf); !errors.As(err, &typeErr) {
+			t.Fatalf("UnmarshalOf(%q -> float32): got err=%v, want UnmarshalTypeError", lit, err)
+		}
+		if fOf != sentinel {
+			t.Fatalf("UnmarshalOf(%q -> float32): modified target to %v", lit, fOf)
+		}
+	}
+
+	// Malformed inputs: must return SyntaxError (or io.ErrUnexpectedEOF on truncated stream) and leave target unchanged.
+	// Note: in a streaming Decoder, top-level "01" decodes "0" and leaves "1" as the next stream value (matching encoding/json),
+	// whereas {"F":01} and Unmarshal("01") must fail with SyntaxError.
+	for _, bad := range []string{"NaN", "Infinity", "-Infinity", "1.", "01", "+1", ".5", "1e", "1e+"} {
+		for _, ep := range entries {
+			const sentinel = float32(7.5)
+			if !(ep.name != "Unmarshal" && bad == "01") {
+				f := sentinel
+				var syntaxErr *json.SyntaxError
+				if err := ep.decode(bad, &f); !errors.As(err, &syntaxErr) && !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("%s(%q -> float32): got err=%v, want SyntaxError or io.ErrUnexpectedEOF", ep.name, bad, err)
+				}
+				if f != sentinel {
+					t.Fatalf("%s(%q -> float32): modified target to %v", ep.name, bad, f)
+				}
+			}
+
+			sf := struct{ F float32 }{F: sentinel}
+			var syntaxErr *json.SyntaxError
+			if err := ep.decode(`{"F":`+bad+`}`, &sf); !errors.As(err, &syntaxErr) {
+				t.Fatalf("%s({\"F\":%s} -> struct): got err=%v, want SyntaxError", ep.name, bad, err)
+			}
+			if (ep.name == "Unmarshal" || bad != "01") && sf.F != sentinel {
+				t.Fatalf("%s({\"F\":%s} -> struct): modified target to %v", ep.name, bad, sf.F)
+			}
+		}
+		const sentinel = float32(7.5)
+		fOf := sentinel
+		var syntaxErr *json.SyntaxError
+		if err := json.UnmarshalOf([]byte(bad), &fOf); !errors.As(err, &syntaxErr) {
+			t.Fatalf("UnmarshalOf(%q -> float32): got err=%v, want SyntaxError", bad, err)
+		}
+		if fOf != sentinel {
+			t.Fatalf("UnmarshalOf(%q -> float32): modified target to %v", bad, fOf)
 		}
 	}
 }

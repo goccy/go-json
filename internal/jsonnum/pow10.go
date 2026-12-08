@@ -81,3 +81,67 @@ func round192(x2, x1, x0 uint64) (uint64, int, bool) {
 	}
 	return m, 11 + 128 - lz, true
 }
+
+// mulPow10Float32 returns the float32 nearest to w * 10^q, rounded to even, and true; or false when that is not
+// decided by the table, or when the value is subnormal, underflows, or overflows float32, which the caller then
+// leaves to strconv.
+func mulPow10Float32(w uint64, q int) (float32, bool) {
+	if w == 0 {
+		return 0, true
+	}
+	if q < minPow10Exp10 || q > maxPow10Exp10 {
+		return 0, false
+	}
+	p := &pow10Table[q-minPow10Exp10]
+	// the lower end: w * T, a number of 192 bits in p2, p1, p0.
+	hi1, lo1 := bits.Mul64(w, p.lo)
+	hi2, lo2 := bits.Mul64(w, p.hi)
+	p0 := lo1
+	p1, carry := bits.Add64(lo2, hi1, 0)
+	p2 := hi2 + carry
+	// the upper end: w * T + w.
+	u0, c0 := bits.Add64(p0, w, 0)
+	u1, c1 := bits.Add64(p1, 0, c0)
+	u2 := p2 + c1
+	m, e, ok := round192To24(p2, p1, p0)
+	if !ok {
+		return 0, false
+	}
+	mu, eu, ok := round192To24(u2, u1, u0)
+	if !ok || mu != m || eu != e {
+		return 0, false
+	}
+	// the value is m * 2^( e + exp2 ), and m has 24 bits.
+	exp := e + p.exp2
+	// a normal float32 is m * 2^exp with 24-bit m and exp from -149 to 104.
+	if exp < -149 || exp > 104 {
+		return 0, false
+	}
+	return math.Float32frombits(uint32(exp+150)<<23 | uint32(m)&(1<<23-1)), true
+}
+
+// round192To24 rounds the 192-bit number x2*2^128 + x1*2^64 + x0, whose top word is not zero, to 24 bits, to even:
+// it returns m and e such that the rounded number is m * 2^e with 2^23 <= m < 2^24.
+func round192To24(x2, x1, x0 uint64) (uint64, int, bool) {
+	if x2 == 0 {
+		return 0, 0, false
+	}
+	lz := bits.LeadingZeros64(x2)
+	// the top 64 bits of the number, and whether a bit below them is set.
+	top := x2<<uint(lz) | x1>>uint(64-lz)
+	if lz == 0 {
+		top = x2
+	}
+	rest := x1<<uint(lz) | x0
+	sticky := rest != 0 || top&(1<<39-1) != 0
+	m := top >> 40
+	half := top>>39&1 != 0
+	if half && (sticky || m&1 != 0) {
+		m++
+		if m == 1<<24 {
+			m >>= 1
+			return m, 40 + 128 - lz + 1, true
+		}
+	}
+	return m, 40 + 128 - lz, true
+}

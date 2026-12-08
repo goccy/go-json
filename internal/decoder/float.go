@@ -1,7 +1,6 @@
 package decoder
 
 import (
-	"math"
 	"reflect"
 	"strconv"
 	"unsafe"
@@ -21,14 +20,6 @@ type floatDecoder struct {
 
 func newFloatDecoder(structName, fieldName string, op func(unsafe.Pointer, float64)) *floatDecoder {
 	return &floatDecoder{op: op, structName: structName, fieldName: fieldName, typ: reflect.TypeOf(float64(0))}
-}
-
-// overflowsFloat32 reports whether f is out of the range of a float32, as reflect.Value.OverflowFloat does.
-func overflowsFloat32(f float64) bool {
-	if f < 0 {
-		f = -f
-	}
-	return math.MaxFloat32 < f && f <= math.MaxFloat64
 }
 
 var (
@@ -108,8 +99,8 @@ type float32Decoder struct {
 func (d *float32Decoder) Decode(ctx *RuntimeContext, cursor, depth int64, p unsafe.Pointer) (int64, error) {
 	buf := ctx.Buf
 	cursor = skipWhiteSpace(buf, cursor)
-	if f, next, ok := parseFloatFast(buf, cursor); ok && validEndNumberChar[buf[next]] && !overflowsFloat32(f) {
-		d.op(p, f)
+	if f, next, ok := parseFloat32Fast(buf, cursor); ok && validEndNumberChar[buf[next]] {
+		*(*float32)(p) = f
 		return next, nil
 	}
 	return d.decodeSlow(ctx, cursor, depth, p)
@@ -138,9 +129,13 @@ func (d *floatDecoder) decodeSlow(ctx *RuntimeContext, cursor, depth int64, p un
 			return 0, err
 		}
 		b := buf[cursor:end]
-		f, parseErr := strconv.ParseFloat(*(*string)(unsafe.Pointer(&b)), 64)
-		// a number of the grammar which ParseFloat fails is out of the range of float64
-		if inRange := parseErr == nil && !(d.is32 && overflowsFloat32(f)); !inRange {
+		bits := 64
+		if d.is32 {
+			bits = 32
+		}
+		f, parseErr := strconv.ParseFloat(*(*string)(unsafe.Pointer(&b)), bits)
+		// a number of the grammar which ParseFloat fails is out of the range of the type
+		if parseErr != nil {
 			// the value is left as it is, as encoding/json leaves it from Go 1.27.2
 			return ctx.numberError(cursor, end, d.typ)
 		}

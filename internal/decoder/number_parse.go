@@ -22,6 +22,10 @@ func parseFloatFast(buf []byte, cursor int64) (float64, int64, bool) {
 	return jsonnum.ParseFloatTerminated(buf, cursor)
 }
 
+func parseFloat32Fast(buf []byte, cursor int64) (float32, int64, bool) {
+	return jsonnum.ParseFloat32Terminated(buf, cursor)
+}
+
 // numberEnd returns the position after the number which starts at start, checked by the grammar of the JSON
 // numbers, which is followed by a byte which may end a value.
 func numberEnd(buf []byte, start int64) (int64, error) {

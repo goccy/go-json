@@ -146,3 +146,110 @@ func TestParseUintAsStrconv(t *testing.T) {
 		}
 	}
 }
+
+// TestParseFloat32AsStrconv parses random, boundary, halfway, MaxFloat32, subnormal, wrapping, malformed, and
+// exponent-saturation inputs with ParseFloat32Terminated, checking bit-for-bit parity with strconv.ParseFloat(s, 32).
+func TestParseFloat32AsStrconv(t *testing.T) {
+	r := rand.New(rand.NewPCG(11, 12))
+	pow64 := new(big.Int).Lsh(big.NewInt(1), 64)
+	expSatOverflow := "0." + strings.Repeat("0", 10001) + "1e100000"
+	expSatUnderflow := "0." + strings.Repeat("0", 10001) + "1e-100000"
+	inputs := []string{
+		"0", "-0", "0.0", "-0.0", "-0e0", "1", "3.14", "1e10", "1e11", "1e22", "1e23",
+		// Double-rounding halfway inputs
+		"1.00000005960464477550", "-1.00000005960464477550",
+		"7.038531e-26", "-7.038531e-26",
+		"9000000000.0000001",
+		"1.000000059604644775390625",
+		"1.0000000596046447753906250000000001",
+		// MaxFloat32 boundary and overflow
+		"3.4028234663852886e38", "3.4028235e38", "3.4028235677973366e38",
+		"-3.4028235e38", "-3.4028235677973366e38",
+		"3.4028235677973367e38", "-3.4028235677973367e38",
+		"1e40", "-1e40", "1e400", "-1e400",
+		// Subnormals and underflow
+		"1.401298464324817e-45", "-1.401298464324817e-45",
+		"7.006492321624086e-46", "7.006492321624085e-46",
+		"1.1754942106924411e-38", "1.1754942807573643e-38", "1.1754943508222875e-38",
+		"1e-46", "-1e-46", "1e-1000", "-1e-1000",
+		// Exponent saturation cancellation cases
+		expSatOverflow, "-" + expSatOverflow,
+		expSatUnderflow, "-" + expSatUnderflow,
+		// Leading zeros > 19 digits
+		"0." + strings.Repeat("0", 25) + "1",
+		"0." + strings.Repeat("0", 25) + "100000005960464477550e21",
+		"0." + strings.Repeat("0", 25) + "34028235e39",
+		// Wrapping uint64 (> 19 digits)
+		"18446744073709551616", "18446744073709551616.5", "1844674407370955161.6", "-1844674407370955161.6",
+		"1" + strings.Repeat("0", 64) + ".5", "18446744073709551616e18",
+		"340282350000000000000000000000000000000",
+		// Malformed inputs
+		"", "-", "01", "-01", "1.", ".5", "+1", "1e", "1e+", "NaN", "Infinity", "-Infinity", "0x1",
+	}
+	for k := range 20 {
+		w := new(big.Int).Mul(pow64, big.NewInt(int64(k+1))).String()
+		inputs = append(inputs, w, w+".5", "-"+w+".5", "0."+w)
+	}
+	for range 200000 {
+		var s string
+		switch r.IntN(4) {
+		case 0:
+			f := math.Float32frombits(r.Uint32())
+			if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+				continue
+			}
+			s = strconv.FormatFloat(float64(f), 'g', -1, 32)
+		case 1:
+			s = strconv.FormatFloat(float64(r.Float32())*math.Pow(10, float64(r.IntN(30)-15)), 'f', r.IntN(12), 32)
+		case 2:
+			s = strconv.FormatUint(r.Uint64()>>r.IntN(64), 10)
+		default:
+			s = strconv.FormatFloat(r.NormFloat64(), 'e', r.IntN(15), 64)
+		}
+		inputs = append(inputs, s)
+	}
+
+	parsed := 0
+	for _, s := range inputs {
+		buf := append([]byte(s), 0)
+		if !IsValid([]byte(s)) {
+			if _, end, ok := ParseFloat32Terminated(buf, 0); ok && int(end) == len(s) {
+				t.Fatalf("ParseFloat32Terminated(%q) parses a text which is not a JSON number", s)
+			}
+			continue
+		}
+		f, end, ok := ParseFloat32Terminated(buf, 0)
+		if !ok {
+			continue
+		}
+		parsed++
+		want, err := strconv.ParseFloat(s, 32)
+		if err != nil || int(end) != len(s) || math.Float32bits(f) != math.Float32bits(float32(want)) {
+			t.Fatalf("ParseFloat32Terminated(%q) = %v (%08x), end=%d; want %v (%08x), end=%d (err=%v)",
+				s, f, math.Float32bits(f), end, float32(want), math.Float32bits(float32(want)), len(s), err)
+		}
+	}
+	if parsed < len(inputs)/2 {
+		t.Errorf("ParseFloat32Terminated parsed %d of %d numbers", parsed, len(inputs))
+	}
+
+	// Verify exponent saturation cancellation cases are rejected by the fast path.
+	for _, s := range []string{expSatOverflow, "-" + expSatOverflow, expSatUnderflow, "-" + expSatUnderflow} {
+		if f, end, ok := ParseFloat32Terminated(append([]byte(s), 0), 0); ok {
+			t.Fatalf("ParseFloat32Terminated(%q) = %v, %d, true; want ok=false", s, f, end)
+		}
+	}
+
+	// Verify non-zero cursor offset and delimiter termination.
+	for _, s := range []string{"0", "-0", "3.14", "1e10", "3.4028234e38"} {
+		buf := append([]byte("  "+s+","), 0)
+		f, end, ok := ParseFloat32Terminated(buf, 2)
+		if !ok {
+			t.Fatalf("ParseFloat32Terminated(%q, 2) returned ok=false", string(buf))
+		}
+		want, err := strconv.ParseFloat(s, 32)
+		if err != nil || int(end) != 2+len(s) || math.Float32bits(f) != math.Float32bits(float32(want)) {
+			t.Fatalf("ParseFloat32Terminated(%q, 2) = %v, %d; want %v, %d", string(buf), f, end, float32(want), 2+len(s))
+		}
+	}
+}

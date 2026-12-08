@@ -210,7 +210,7 @@ func (s *Stream) decodeNested(dec Decoder, p unsafe.Pointer, depth int64) error 
 // error: decodeWhole then reads it whole and decodes it again, and reports the error.
 func (s *Stream) decodeScalar(dec Decoder, p unsafe.Pointer, depth int64) bool {
 	switch d := dec.(type) {
-	case *stringDecoder, *intDecoder, *uintDecoder, *floatDecoder, *boolDecoder, *numberDecoder, v2StringDecoder:
+	case *stringDecoder, *intDecoder, *uintDecoder, *floatDecoder, *float32Decoder, *boolDecoder, *numberDecoder, v2StringDecoder:
 	case *v2InterfaceDecoder:
 		// the value of a nil interface{} without functions of unmarshaling, which the decoder of v1 decodes ( see
 		// v2InterfaceDecoder.Decode ): a value which an interface value holds may be decoded by a method, and a

@@ -533,7 +533,7 @@ func (d *v2StructDecoder) decodeMembersAsV1(ctx *RuntimeContext, cursor, depth i
 // ( see plainFieldV2 ), or a name whose field by its folded name is not decided ( see foldedFieldV2 ), which the loops
 // of Decode don't find as it is.
 func (d *v2StructDecoder) decodedMember(ctx *RuntimeContext, buf []byte, start int64) (*structFieldSet, int64, []byte, error) {
-	candidate, end, err := d.keyDecoder.decodeKey(buf, start, false)
+	candidate, end, err := d.keyDecoder.decodeKey(ctx, buf, start, false)
 	if err != nil {
 		return nil, 0, nil, err
 	}

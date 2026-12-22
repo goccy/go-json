@@ -99,7 +99,7 @@ func (d *structDecoder) Decode(ctx *RuntimeContext, cursor, depth int64, p unsaf
 	}
 	disallowUnknownFields := (ctx.Option.Flags & DisallowUnknownFieldsOption) != 0
 	for {
-		field, c, err := d.decodeKey(buf, cursor, disallowUnknownFields)
+		field, c, err := d.decodeKey(ctx, buf, cursor, disallowUnknownFields)
 		if err != nil {
 			return 0, err
 		}
@@ -166,7 +166,7 @@ func (d *structDecoder) decodeObjectFirstWin(ctx *RuntimeContext, cursor, depth 
 	)
 	disallowUnknownFields := (ctx.Option.Flags & DisallowUnknownFieldsOption) != 0
 	for {
-		field, c, err := d.decodeKey(buf, cursor, disallowUnknownFields)
+		field, c, err := d.decodeKey(ctx, buf, cursor, disallowUnknownFields)
 		if err != nil {
 			return 0, err
 		}
@@ -215,7 +215,7 @@ func (d *structDecoder) decodeObjectFirstWin(ctx *RuntimeContext, cursor, depth 
 				}
 				cursor = c
 				seenFieldNum++
-				if d.fieldUniqueNameNum <= seenFieldNum {
+				if d.fieldUniqueNameNum <= seenFieldNum && !disallowUnknownFields {
 					// every field is decoded: the rest of the object is skipped, which is nothing in most objects,
 					// whose last key is the last field
 					if cursor = skipWhiteSpace(buf, cursor); char(b, cursor) == '}' {
@@ -279,10 +279,10 @@ func (d *structDecoder) DecodePath(ctx *RuntimeContext, cursor, depth int64) ([]
 }
 
 // decodeKey reads the key of an object at cursor, and returns its field or nil, and the position after it.
-// A key which matches no field is an error if disallowUnknownFields is set. It is a function of its own, so that
-// the loop of Decode keeps its values in the registers, and the key is not returned, which would take registers
-// of the loop too.
-func (d *structDecoder) decodeKey(buf []byte, cursor int64, disallowUnknownFields bool) (*structFieldSet, int64, error) {
+// A key which matches no field records its error if disallowUnknownFields is set ( see unknownField ). It is a
+// function of its own, so that the loop of Decode keeps its values in the registers, and the key is not returned,
+// which would take registers of the loop too.
+func (d *structDecoder) decodeKey(ctx *RuntimeContext, buf []byte, cursor int64, disallowUnknownFields bool) (*structFieldSet, int64, error) {
 	if buf[cursor] != '"' {
 		cursor = skipWhiteSpace(buf, cursor)
 		if buf[cursor] != '"' {
@@ -302,7 +302,7 @@ func (d *structDecoder) decodeKey(buf []byte, cursor int64, disallowUnknownField
 			// so is computed while they are folded, and the mask of the bytes from the bits of the special byte.
 			n := bits.TrailingZeros64(special) / 8
 			if buf[start+int64(n)] != '"' {
-				return d.decodeKeyNotASCII(buf, cursor, disallowUnknownFields)
+				return d.decodeKeyNotASCII(ctx, buf, cursor, disallowUnknownFields)
 			}
 			m := (special ^ (special - 1)) >> 8
 			w0 &= m
@@ -315,7 +315,7 @@ func (d *structDecoder) decodeKey(buf []byte, cursor int64, disallowUnknownField
 				field = keys.findASCII(buf[start:start+int64(n)], w0, 0)
 			}
 			if field == nil && disallowUnknownFields {
-				return nil, 0, unknownFieldError(buf[start : start+int64(n)])
+				ctx.unknownField(buf[start : start+int64(n)])
 			}
 			return field, start + int64(n) + 1, nil
 		}
@@ -326,13 +326,13 @@ func (d *structDecoder) decodeKey(buf []byte, cursor int64, disallowUnknownField
 		for special == 0 {
 			end += 8
 			if end+8 > int64(cap(buf)) {
-				return d.decodeKeyByScan(buf, cursor, disallowUnknownFields)
+				return d.decodeKeyByScan(ctx, buf, cursor, disallowUnknownFields)
 			}
 			special = specialKeyBytes(load64(buf, end))
 		}
 		end += int64(bits.TrailingZeros64(special) / 8)
 		if buf[end] != '"' {
-			return d.decodeKeyNotASCII(buf, cursor, disallowUnknownFields)
+			return d.decodeKeyNotASCII(ctx, buf, cursor, disallowUnknownFields)
 		}
 		key := buf[start:end]
 		n := len(key)
@@ -350,11 +350,11 @@ func (d *structDecoder) decodeKey(buf []byte, cursor int64, disallowUnknownField
 			}
 		}
 		if field == nil && disallowUnknownFields {
-			return nil, 0, unknownFieldError(key)
+			ctx.unknownField(key)
 		}
 		return field, end + 1, nil
 	}
-	return d.decodeKeyByScan(buf, cursor, disallowUnknownFields)
+	return d.decodeKeyByScan(ctx, buf, cursor, disallowUnknownFields)
 }
 
 // decodeKeyNotASCII is decodeKey for a key which has a byte which is not ASCII, or an escape. A key without an
@@ -362,12 +362,12 @@ func (d *structDecoder) decodeKey(buf []byte, cursor int64, disallowUnknownField
 // first: a key is usually the same as the key of its field, which it is found by whatever the fold of its runes,
 // because a key which is the same wins over the others. Any other key is folded rune by rune if its runes may
 // fold to the ones of a key, and else is of no field. A key with an escape is scanned as a string.
-func (d *structDecoder) decodeKeyNotASCII(buf []byte, cursor int64, disallowUnknownFields bool) (*structFieldSet, int64, error) {
+func (d *structDecoder) decodeKeyNotASCII(ctx *RuntimeContext, buf []byte, cursor int64, disallowUnknownFields bool) (*structFieldSet, int64, error) {
 	start := cursor + 1
 	end := start
 	for {
 		if end+8 > int64(cap(buf)) {
-			return d.decodeKeyByScan(buf, cursor, disallowUnknownFields)
+			return d.decodeKeyByScan(ctx, buf, cursor, disallowUnknownFields)
 		}
 		if special := keyEndBytes(load64(buf, end)); special != 0 {
 			end += int64(bits.TrailingZeros64(special) / 8)
@@ -376,7 +376,7 @@ func (d *structDecoder) decodeKeyNotASCII(buf []byte, cursor int64, disallowUnkn
 		end += 8
 	}
 	if buf[end] != '"' {
-		return d.decodeKeyByScan(buf, cursor, disallowUnknownFields)
+		return d.decodeKeyByScan(ctx, buf, cursor, disallowUnknownFields)
 	}
 	key := buf[start:end]
 	n := len(key)
@@ -411,13 +411,13 @@ func (d *structDecoder) decodeKeyNotASCII(buf []byte, cursor int64, disallowUnkn
 		}
 	}
 	if field == nil && disallowUnknownFields {
-		return nil, 0, unknownFieldError(key)
+		ctx.unknownField(key)
 	}
 	return field, end + 1, nil
 }
 
 // decodeKeyByScan is decodeKey for any key, which it scans as a string.
-func (d *structDecoder) decodeKeyByScan(buf []byte, cursor int64, disallowUnknownFields bool) (*structFieldSet, int64, error) {
+func (d *structDecoder) decodeKeyByScan(ctx *RuntimeContext, buf []byte, cursor int64, disallowUnknownFields bool) (*structFieldSet, int64, error) {
 	rawKey, next, info, err := d.stringDecoder.scanString(buf, cursor)
 	if next < 0 {
 		rawKey, next, info, err = d.stringDecoder.scanStringRest(buf, rawKey, -next-1, info)
@@ -427,7 +427,7 @@ func (d *structDecoder) decodeKeyByScan(buf []byte, cursor int64, disallowUnknow
 	}
 	field, key := d.keys.lookup(rawKey, info)
 	if field == nil && disallowUnknownFields {
-		return nil, 0, unknownFieldError(key)
+		ctx.unknownField(key)
 	}
 	return field, next, nil
 }
@@ -445,6 +445,15 @@ func (d *structDecoder) decodeOther(ctx *RuntimeContext, cursor, depth int64) (i
 
 func unknownFieldError(key []byte) error {
 	return fmt.Errorf("json: unknown field %q", key)
+}
+
+// unknownField records the error of the unknown field key, if it is the first error of the decoding, as
+// encoding/json records it: the value of the field is skipped, the decoding goes on, and the first error in
+// input order is returned at the end.
+func (ctx *RuntimeContext) unknownField(key []byte) {
+	if ctx.typeError == nil {
+		ctx.typeError = &pendingTypeError{plain: unknownFieldError(key)}
+	}
 }
 
 // specialKeyBytes returns the word which has the top bit of the first byte of w which ends a simple key, and

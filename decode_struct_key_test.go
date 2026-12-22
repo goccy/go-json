@@ -159,6 +159,65 @@ func TestStructKeyUnknownFields(t *testing.T) {
 	}
 }
 
+// With DisallowUnknownFields, the first error in input order is returned, as encoding/json does: an unknown
+// field does not replace an earlier type error, and the fields after it are still decoded.
+func TestStructKeyUnknownFieldErrorOrder(t *testing.T) {
+	type S struct{ A, B int }
+	type Outer struct{ S S }
+	type WithMap struct {
+		M map[int]int
+		A int
+	}
+	pad := strings.Repeat(" ", 70000)
+	for _, tc := range []struct {
+		in  string
+		new func() any
+	}{
+		{`{"A":"x","Z":1,"B":2}`, func() any { return new(S) }},
+		{`{"Z":1,"A":5}`, func() any { return new(S) }},
+		{`{"Z":1,"A":"x","B":2}`, func() any { return new(S) }},
+		{`{"A":"x","Z":1,"Y":2,"B":2}`, func() any { return new(S) }},
+		{`{"S":{"A":"x","Z":1,"B":2}}`, func() any { return new(Outer) }},
+		{`[{"A":"x","Z":1,"B":2}]`, func() any { return new([]S) }},
+		{`{"M":{"x":1},"Z":1,"A":5}`, func() any { return new(WithMap) }},
+		// unknown keys of every shape the key is read by
+		{`{"A":"x","longunknownkey":1,"B":2}`, func() any { return new(S) }},
+		{`{"A":"x","élan":1,"B":2}`, func() any { return new(S) }},
+		{`{"A":"x","unkn\u006fwn":1,"B":2}`, func() any { return new(S) }},
+		// a long value, which a Decoder decodes element by element
+		{`{"A":"x",` + pad + `"Z":1,"B":2}`, func() any { return new(S) }},
+		{`{"Z":1,` + pad + `"A":5}`, func() any { return new(S) }},
+	} {
+		// the kind of the error, without the struct name encoding/json and go-json spell differently
+		kind := func(err error) string {
+			if err == nil {
+				return ""
+			}
+			msg := err.Error()
+			if i := strings.Index(msg, " into Go "); i >= 0 {
+				msg = msg[:i]
+			}
+			return msg
+		}
+		want := tc.new()
+		wdec := stdjson.NewDecoder(strings.NewReader(tc.in))
+		wdec.DisallowUnknownFields()
+		werr := wdec.Decode(want)
+		got := tc.new()
+		gdec := json.NewDecoder(strings.NewReader(tc.in))
+		gdec.DisallowUnknownFields()
+		gerr := gdec.Decode(got)
+		if !reflect.DeepEqual(got, want) || kind(gerr) != kind(werr) {
+			t.Fatalf("%.40q:\n got %+v, %v\nwant %+v, %v", tc.in, got, gerr, want, werr)
+		}
+		gotWhole := tc.new()
+		errWhole := json.UnmarshalLikeDecoder([]byte(tc.in), gotWhole, true, false)
+		if !reflect.DeepEqual(gotWhole, want) || kind(errWhole) != kind(werr) {
+			t.Fatalf("%.40q whole:\n got %+v, %v\nwant %+v, %v", tc.in, gotWhole, errWhole, want, werr)
+		}
+	}
+}
+
 func TestStructKeyEveryLength(t *testing.T) {
 	// A struct with a key of every length around the words the keys are read by, decoded from the middle and
 	// from the end of the input, through Unmarshal and through a Decoder. A key differs from the others of its

@@ -1028,7 +1028,7 @@ func (s *Stream) decodeStructElementsV2(d *v2StructDecoder, p unsafe.Pointer, de
 		name := quoted[1 : len(quoted)-1]
 		if !plain {
 			// a name which v2StructDecoder.Decode finds by memberOf
-			candidate, _, err := d.keyDecoder.decodeKey(s.buf[:s.length+1], start, false)
+			candidate, _, err := d.keyDecoder.decodeKey(ctx, s.buf[:s.length+1], start, false)
 			if err != nil {
 				return s.placeAt(err, step)
 			}
@@ -1122,7 +1122,7 @@ func (s *Stream) decodeStructMembersV2(d *v2StructDecoder, p unsafe.Pointer, dep
 		field, plain := exactField(d.keyDecoder.keys, key, info)
 		if !plain {
 			// a name which v2StructDecoder.Decode finds by memberOf, which is copied decoded
-			candidate, _, err := d.keyDecoder.decodeKey(s.buf[:s.length+1], start, false)
+			candidate, _, err := d.keyDecoder.decodeKey(ctx, s.buf[:s.length+1], start, false)
 			if err != nil {
 				return s.placeAt(err, step)
 			}

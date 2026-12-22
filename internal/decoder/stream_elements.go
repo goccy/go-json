@@ -812,18 +812,11 @@ func (s *Stream) decodeStructElements(d *structDecoder, p unsafe.Pointer, depth 
 		}
 		var field *structFieldSet
 		var inputName []byte
-		if seenNum == 0 || seenNum < d.fieldUniqueNameNum {
+		if seenNum == 0 || seenNum < d.fieldUniqueNameNum || disallowUnknownFields {
 			var decodedKey []byte
 			field, decodedKey = d.keys.lookup(key, info)
 			if field == nil && disallowUnknownFields {
-				err := unknownFieldError(decodedKey)
-				if serr := s.memberValue(); serr != nil {
-					return serr
-				}
-				if serr := s.skipNested(depth); serr != nil {
-					return serr
-				}
-				return s.restAfter(err, true, depth)
+				s.ctx.unknownField(decodedKey)
 			}
 			if field != nil {
 				// the name of the step of a type error of the value, which a read may overwrite in the buffer
